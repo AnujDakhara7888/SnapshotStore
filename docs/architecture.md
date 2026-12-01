@@ -34,7 +34,9 @@ back to the backend without interpretation; they are not treated as checksums.
 
 Listing is deliberately excluded from the transactional interface. Readers
 discover committed state by resolving `HEAD` once and loading its immutable
-manifest. Listing may later support diagnostics, but never commit discovery.
+manifest. The S3 adapter can use a one-key listing to distinguish a missing
+object from a denied read. Committed snapshots still come from `HEAD` and
+their immutable manifests.
 
 ## Metadata model
 
@@ -130,5 +132,6 @@ filesystem adapter are implemented. Concurrent local writers recheck the
 replay registry and rebase without re-encoding data. The recovery harness
 injects applied and unapplied outcomes at every append write boundary. The
 complete recovery matrix, local command-line interface, raw descriptor export,
-and ColumnScope descriptor-consumer smoke path are implemented. The S3 adapter
-and real AWS validation remain unavailable.
+and ColumnScope descriptor-consumer smoke path are implemented. The optional
+[S3 adapter and smoke test](s3-conditional-writes.md) exercise the same table
+protocol on AWS general-purpose buckets.

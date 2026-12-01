@@ -5,6 +5,8 @@
 //! `HEAD` and immutable manifests.
 
 pub mod local;
+#[cfg(feature = "s3-check")]
+pub mod s3;
 
 use std::fmt;
 use std::str::FromStr;
