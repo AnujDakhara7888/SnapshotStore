@@ -42,12 +42,10 @@ A separate integration test writes a nullable Arrow `RecordBatch` to a
 Zstandard-compressed Parquet file and reads it back without changing its schema,
 values, nulls, or row order.
 
-The [AWS S3 conditional-write check](docs/s3-conditional-writes.md) exercises
-the object-level operations a future adapter needs for publication. The
-following table guarantees still need real-backend evidence:
-
-- optimistic compare-and-swap publication for AWS S3;
-- replay and bounded-rebase behavior equivalent to the local backend.
+The optional AWS S3 adapter uses those same table operations over S3
+general-purpose buckets. The [AWS checks](docs/s3-conditional-writes.md)
+cover the object-level conditional writes and a separate table smoke test
+for publication, replay, bounded rebase, pinned reads, and history.
 
 Caller-supplied batch IDs are replay-safe on a current snapshot. A canonical
 logical fingerprint is independent of Arrow chunking and Parquet layout;
@@ -149,8 +147,9 @@ distributed consensus, and a network service are outside the initial scope.
 
 The current code defines and tests table initialization, bounded append
 publication, pinned and historical reads, storage and metadata contracts, a
-stable snapshot descriptor, a local durable backend, and a structured local
-command-line interface. It does not yet provide validated S3 behavior.
+stable snapshot descriptor, a local durable backend, an optional S3 adapter,
+and a structured local command-line interface. The AWS smoke test covers a
+small subset of the local recovery matrix.
 The descriptor fixture for the shared scalar subset is accepted by the live
 ColumnScope parser; SnapshotStore's additional `uint64` type is not yet
 supported by that consumer.

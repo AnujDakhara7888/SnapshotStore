@@ -3,6 +3,7 @@ use std::error::Error;
 use std::fs::OpenOptions;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
@@ -12,7 +13,11 @@ use object_store::{
     ClientOptions, ObjectStore, ObjectStoreExt, PutMode, PutOptions, RetryConfig, UpdateVersion,
 };
 use serde::Serialize;
+use snapshotstore::storage::ObjectKey;
+use snapshotstore::storage::s3::S3Storage;
 use uuid::Uuid;
+
+mod s3_table_smoke;
 
 type CheckResult<T> = Result<T, Box<dyn Error>>;
 
@@ -23,7 +28,11 @@ struct Args {
     #[arg(long)]
     prefix: Option<String>,
 
-    /// Write a new JSON report after all four checks pass.
+    /// Run the table publication, replay, and pinned-read smoke test instead.
+    #[arg(long)]
+    table: bool,
+
+    /// Write a new JSON report after all selected checks pass.
     #[arg(long)]
     report: Option<PathBuf>,
 }
@@ -36,7 +45,7 @@ struct Report<'a> {
     source_sha: &'a str,
     worktree_clean: bool,
     object_suffix: &'a str,
-    checks_passed: [&'a str; 4],
+    checks_passed: &'a [&'a str],
 }
 
 fn parse_prefix(value: &str) -> CheckResult<(&str, &str)> {
@@ -226,19 +235,35 @@ async fn run(args: Args) -> CheckResult<()> {
     {
         builder = builder.with_token(token);
     }
-    let first = builder
-        .clone()
-        .build()
-        .map_err(|error| store_error("build first AWS client", error))?;
-    let second = builder
-        .build()
-        .map_err(|error| store_error("build second AWS client", error))?;
-    let suffix = format!("snapshotstore-cas-{}", Uuid::new_v4());
-    let key = Path::parse(format!("{prefix}/{suffix}"))?;
-    // Print the suffix before writing so the operator can find the fixture
-    // even if a request times out or a check fails.
+    let kind = if args.table { "table" } else { "cas" };
+    let suffix = format!("snapshotstore-{kind}-{}", Uuid::new_v4());
+    let path = format!("{prefix}/{suffix}");
+    // Publish the fixture suffix before writes so a failed run can be cleaned up.
     eprintln!("AWS S3 test object suffix: {suffix}");
-    check_conditional_writes(&first, &second, &key).await?;
+    let checks_passed = if args.table {
+        let root = ObjectKey::parse(path)?;
+        let first = S3Storage::new(builder.clone(), root.clone())
+            .map_err(|error| store_error("build first AWS storage adapter", error))?;
+        let second = S3Storage::new(builder, root)
+            .map_err(|error| store_error("build second AWS storage adapter", error))?;
+        s3_table_smoke::check(Arc::new(first), Arc::new(second)).await?;
+        s3_table_smoke::CHECKS
+    } else {
+        let first = builder
+            .clone()
+            .build()
+            .map_err(|error| store_error("build first AWS client", error))?;
+        let second = builder
+            .build()
+            .map_err(|error| store_error("build second AWS client", error))?;
+        check_conditional_writes(&first, &second, &Path::parse(path)?).await?;
+        &[
+            "create_if_absent",
+            "replace_with_current_etag",
+            "reject_stale_etag",
+            "race_same_etag",
+        ]
+    };
     let report = Report {
         backend: "AWS S3",
         client: "object_store 0.14.2",
@@ -246,12 +271,7 @@ async fn run(args: Args) -> CheckResult<()> {
         source_sha: &source_sha,
         worktree_clean,
         object_suffix: &suffix,
-        checks_passed: [
-            "create_if_absent",
-            "replace_with_current_etag",
-            "reject_stale_etag",
-            "race_same_etag",
-        ],
+        checks_passed,
     };
     let mut json = serde_json::to_vec_pretty(&report)?;
     json.push(b'\n');
@@ -280,6 +300,7 @@ async fn main() -> std::process::ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
 
     use bytes::Bytes;
@@ -290,11 +311,15 @@ mod tests {
     };
 
     use super::*;
+    use snapshotstore::storage::{Storage, StorageError, StorageOperation};
 
     #[derive(Debug, Default)]
     struct Fixture {
-        object: Option<(String, Bytes)>,
+        objects: BTreeMap<String, (String, Bytes)>,
         writes: usize,
+        deny_reads: bool,
+        deny_listing: bool,
+        lose_next_put_response: bool,
     }
 
     #[derive(Debug, Clone, Default)]
@@ -309,12 +334,52 @@ mod tests {
     #[async_trait::async_trait]
     impl HttpService for FixtureConnector {
         async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
-            assert!(request.uri().path().ends_with("/disposable/cas-check"));
             let (request, body) = request.into_parts();
             let bytes = body.collect().await?.to_bytes();
             let mut fixture = self.0.lock().unwrap();
+            if let Some(query) = request.uri.query() {
+                if query.split('&').any(|entry| entry == "list-type=2") {
+                    let prefix = query
+                        .split('&')
+                        .find_map(|entry| entry.strip_prefix("prefix="))
+                        .expect("an exact key prefix")
+                        .replace("%2F", "/");
+                    assert!(prefix.starts_with("disposable/"));
+                    assert!(query.split('&').any(|entry| entry == "max-keys=1"));
+                    if fixture.deny_listing {
+                        return Ok(status(403));
+                    }
+                    let first = fixture
+                        .objects
+                        .range(prefix.clone()..)
+                        .next()
+                        .filter(|(key, _)| key.starts_with(&prefix));
+                    let content = first
+                        .map(|(key, (tag, bytes))| {
+                            format!(
+                                "<Contents><Key>{key}</Key><LastModified>2026-11-25T15:00:00Z</LastModified><ETag>{tag}</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass></Contents>",
+                                bytes.len()
+                            )
+                        })
+                        .unwrap_or_default();
+                    return Ok(HttpResponse::new(
+                        format!("<ListBucketResult><IsTruncated>false</IsTruncated>{content}</ListBucketResult>")
+                            .into(),
+                    ));
+                }
+            }
+            let key = request
+                .uri
+                .path()
+                .strip_prefix("/test-bucket/")
+                .expect("path-style test bucket");
+            assert!(key.starts_with("disposable/"));
             if request.method == "GET" {
-                let (tag, bytes) = fixture.object.as_ref().expect("test object exists");
+                let Some((tag, bytes)) = fixture.objects.get(key).filter(|_| !fixture.deny_reads)
+                else {
+                    // S3 masks missing object GETs as 403 without bucket-wide listing.
+                    return Ok(status(403));
+                };
                 let mut response = HttpResponse::new(bytes.clone().into());
                 let headers = response.headers_mut();
                 headers.insert("etag", tag.parse().unwrap());
@@ -332,11 +397,11 @@ mod tests {
             let allowed = match (absent, matches) {
                 (Some(wildcard), None) => {
                     assert_eq!(wildcard, "*");
-                    fixture.object.is_none()
+                    !fixture.objects.contains_key(key)
                 }
                 (None, Some(token)) => fixture
-                    .object
-                    .as_ref()
+                    .objects
+                    .get(key)
                     .is_some_and(|(tag, _)| token == tag.as_str()),
                 _ => panic!("expected exactly one conditional write header"),
             };
@@ -345,12 +410,32 @@ mod tests {
                 fixture.writes += 1;
                 let tag = format!("\"fixture-{}\"", fixture.writes);
                 response.headers_mut().insert("etag", tag.parse().unwrap());
-                fixture.object = Some((tag, bytes));
+                fixture.objects.insert(key.to_owned(), (tag, bytes));
+                if std::mem::take(&mut fixture.lose_next_put_response) {
+                    return Ok(status(500));
+                }
             } else {
                 *response.status_mut() = 412.try_into().unwrap();
             }
             Ok(response)
         }
+    }
+
+    fn status(code: u16) -> HttpResponse {
+        let mut response = HttpResponse::new(Bytes::new().into());
+        *response.status_mut() = code.try_into().unwrap();
+        response
+    }
+
+    fn fixture_builder(connector: FixtureConnector) -> AmazonS3Builder {
+        AmazonS3Builder::new()
+            .with_bucket_name("test-bucket")
+            .with_region("us-east-1")
+            .with_access_key_id("test-key")
+            .with_secret_access_key("test-secret")
+            .with_virtual_hosted_style_request(false)
+            .with_conditional_put(S3ConditionalPut::ETagMatch)
+            .with_http_connector(connector)
     }
 
     #[test]
@@ -374,18 +459,84 @@ mod tests {
     #[tokio::test]
     async fn s3_client_sends_conditional_headers_and_checks_the_winner() {
         let connector = FixtureConnector::default();
-        let builder = AmazonS3Builder::new()
-            .with_bucket_name("test-bucket")
-            .with_region("us-east-1")
-            .with_access_key_id("test-key")
-            .with_secret_access_key("test-secret")
-            .with_conditional_put(S3ConditionalPut::ETagMatch)
-            .with_http_connector(connector.clone());
+        let builder = fixture_builder(connector.clone());
         let first = builder.clone().build().unwrap();
         let second = builder.build().unwrap();
         check_conditional_writes(&first, &second, &Path::from("disposable/cas-check"))
             .await
             .unwrap();
         assert_eq!(connector.0.lock().unwrap().writes, 3);
+    }
+
+    #[tokio::test]
+    async fn s3_table_smoke_verifies_publication_and_history() {
+        let builder = fixture_builder(FixtureConnector::default());
+        let prefix = ObjectKey::parse("disposable/table").unwrap();
+        let first = S3Storage::new(builder.clone(), prefix.clone()).unwrap();
+        let second = S3Storage::new(builder, prefix).unwrap();
+        s3_table_smoke::check(Arc::new(first), Arc::new(second))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn s3_read_denial_requires_proof_of_exact_key_absence() {
+        let connector = FixtureConnector::default();
+        let storage = S3Storage::new(
+            fixture_builder(connector.clone()),
+            ObjectKey::parse("disposable/table").unwrap(),
+        )
+        .unwrap();
+        let head = ObjectKey::parse("HEAD").unwrap();
+        let neighbor = ObjectKey::parse("HEAD-shadow").unwrap();
+        storage
+            .put_immutable(&neighbor, Bytes::from_static(b"neighbor"))
+            .await
+            .unwrap();
+        assert_eq!(
+            storage.get_with_token(&head).await,
+            Err(StorageError::NotFound { key: head.clone() })
+        );
+        storage
+            .create_if_absent(&head, Bytes::from_static(b"head"))
+            .await
+            .unwrap();
+        connector.0.lock().unwrap().deny_reads = true;
+        assert!(matches!(
+            storage.get_with_token(&head).await,
+            Err(StorageError::Unavailable { .. })
+        ));
+        connector.0.lock().unwrap().deny_listing = true;
+        let missing = ObjectKey::parse("missing").unwrap();
+        assert!(matches!(
+            storage.get_with_token(&missing).await,
+            Err(StorageError::Unavailable { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn s3_applied_write_with_server_error_remains_unknown_and_is_not_retried() {
+        let connector = FixtureConnector::default();
+        let storage = S3Storage::new(
+            fixture_builder(connector.clone()),
+            ObjectKey::parse("disposable/table").unwrap(),
+        )
+        .unwrap();
+        let head = ObjectKey::parse("HEAD").unwrap();
+        let version = storage
+            .create_if_absent(&head, Bytes::from_static(b"old"))
+            .await
+            .unwrap();
+        connector.0.lock().unwrap().lose_next_put_response = true;
+        assert!(matches!(
+            storage
+                .replace_if_token_matches(&head, &version, Bytes::from_static(b"new"))
+                .await,
+            Err(StorageError::UnknownWriteOutcome {
+                operation: StorageOperation::ReplaceIfTokenMatches,
+                ..
+            })
+        ));
+        assert_eq!(storage.get_with_token(&head).await.unwrap().bytes, "new");
     }
 }
